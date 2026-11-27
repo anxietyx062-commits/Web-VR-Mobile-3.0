@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>Hand Tracking VR</title>
+<style>
+  :root{--bg:#000;--g1:#111;--g2:#1c1c1c;--g3:#444;--g4:#8a8a8a;--fg:#fff}
+  html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;touch-action:none;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-weight:300;color:var(--fg)}
+  canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #divider{position:fixed;top:0;bottom:0;left:50%;width:2px;margin-left:-1px;background:#000;display:none;z-index:2}
+  video{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
+  #start{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:#000;text-align:center;padding:24px}
+  #start h1{margin:0;font-weight:200;font-size:26px;letter-spacing:.42em;text-transform:uppercase;padding-left:.42em}
+  #start p{margin:0;max-width:440px;color:var(--g4);line-height:1.55;font-size:14px}
+  #start .rule{width:40px;height:1px;background:var(--g3)}
+  button{font:inherit;font-weight:400;color:var(--fg);background:transparent;border:1px solid var(--g3);border-radius:999px;padding:10px 22px;font-size:13px;letter-spacing:.08em;text-transform:uppercase}
+  button:active{background:var(--fg);color:#000}
+  #go{padding:13px 38px;border-color:var(--fg);font-size:14px}
+  #msg{color:var(--g4);min-height:18px;font-size:13px;max-width:440px}
+  #menu{position:fixed;top:max(10px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:5;display:none;gap:6px;padding:6px;background:rgba(0,0,0,.72);border:1px solid var(--g3);border-radius:999px}
+  #menu button{border:0;padding:8px 14px;font-size:11px;color:#ddd}
+  #menu button:active{background:#fff;color:#000}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="divider"></div>
+<video id="video" playsinline muted autoplay></video>
+
+<div id="start">
+  <h1>Hand Tracking</h1>
+  <div class="rule"></div>
+  <p>Câmera traseira e giroscópio. Suas mãos viram um modelo 3D em tempo real. Faça a <b>pinça</b> (polegar + indicador) sobre uma janela para segurar e mover. Use as duas mãos para redimensionar. Aponte o indicador para tocar nos botões. Toque em <b>Transformar Espaço</b> para criar um quarto gamer cyberpunk ao seu redor.</p>
+  <button id="go">Iniciar</button>
+  <div id="msg"></div>
+</div>
+
+<div id="menu">
+  <button id="bVR">VR</button>
+  <button id="bCam">Câmera</button>
+  <button id="bHand">Mão</button>
+  <button id="bSpace">Espaço</button>
+  <button id="bRec">Centralizar</button>
+  <button id="bFull">Tela cheia</button>
+</div>
+
+<script>
+window.addEventListener('error', e => { const m = document.getElementById('msg'); if (m) m.textContent = 'Erro: ' + e.message; });
+window.addEventListener('unhandledrejection', e => { const m = document.getElementById('msg'); if (m) m.textContent = 'Erro: ' + (e.reason && e.reason.message || e.reason); });
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const HFOV = 65 * Math.PI / 180;   // campo de visão horizontal assumido da câmera
+const D = 1.2;                     // distância do plano da câmera (passthrough)
+const GAIN = 1.5;                  // escala do espaço virtual (alcance das mãos)
+const HAND_REAL = 0.09;            // pulso -> base do dedo médio (m)
+const IPD = 0.064;
+const clamp = THREE.MathUtils.clamp;
+
+// ================= Cena =================
+const renderer = new THREE.WebGLRenderer({canvas: $('gl'), antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+scene.fog = new THREE.Fog(0x1a0a30, 6, 130);
+const hemi = new THREE.HemisphereLight(0xffffff, 0x666666, 1.05); scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffffff, 0.8); sun.position.set(0.5, 1, 1); scene.add(sun);
+
+const rig = new THREE.Group(); scene.add(rig);   // "cabeça": recebe o giroscópio
+const cam = new THREE.PerspectiveCamera(60, 1, 0.02, 400);
+const camL = new THREE.PerspectiveCamera(60, 1, 0.02, 400);
+const camR = new THREE.PerspectiveCamera(60, 1, 0.02, 400);
+camL.position.x = -IPD / 2; camR.position.x = IPD / 2;
+rig.add(cam, camL, camR);
+
+// ================= Passthrough (câmera como fundo) =================
+const video = $('video');
+const vidTex = new THREE.VideoTexture(video);
+vidTex.minFilter = vidTex.magFilter = THREE.LinearFilter; vidTex.generateMipmaps = false;
+const pass = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
+  new THREE.MeshBasicMaterial({map: vidTex, depthTest: false, depthWrite: false, fog: false, toneMapped: false, side: THREE.DoubleSide}));
+pass.position.z = -D; pass.renderOrder = -100; rig.add(pass);
+let PW = 1, PH = 1, facing = 'environment';
+function fitPass(aspect) {
+  const vw = 2 * Math.tan(HFOV / 2) * D, vh = vw / aspect;
+  const va = (video.videoWidth || 4) / (video.videoHeight || 3);
+  PH = Math.max(vh, vw / va); PW = PH * va;
+  pass.scale.set(facing === 'user' ? -PW : PW, PH, 1);
+}
+function setFov(c, aspect) {
+  c.aspect = aspect; c.fov = 2 * Math.atan(Math.tan(HFOV / 2) / aspect) * 180 / Math.PI; c.updateProjectionMatrix();
+}
+
+// ================= Mão esquelética minimalista =================
+const SKINS = [['Branco', 0xffffff], ['Cinza', 0xb4b4b4], ['Grafite', 0x3c3c3c]];
+let skinIdx = 0;
+const skin = new THREE.MeshBasicMaterial({color: SKINS[0][1], fog: false});
+const palmMat = new THREE.MeshBasicMaterial({color: 0xffffff, transparent: true, opacity: 0.1, depthWrite: false, side: THREE.DoubleSide, fog: false});
+const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const TIPS = [4, 8, 12, 16, 20], RING = [0, 1, 5, 9, 13, 17], BONE_R = 0.0016 * GAIN;
+const sphereGeo = new THREE.SphereGeometry(1, 10, 8), boneGeo = new THREE.CylinderGeometry(1, 1, 1, 6);
+const UP = new THREE.Vector3(0, 1, 0), tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3();
+
+function makeHand() {
+  const g = new THREE.Group(), joints = [], bones = [];
+  for (let i = 0; i < 21; i++) {
+    const j = new THREE.Mesh(sphereGeo, skin);
+    j.scale.setScalar((TIPS.includes(i) ? 0.0058 : i === 0 ? 0.0065 : 0.0042) * GAIN); g.add(j); joints.push(j);
+  }
+  CONN.forEach(() => { const b = new THREE.Mesh(boneGeo, skin); g.add(b); bones.push(b); });
+  const pg = new THREE.BufferGeometry(); pg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(7 * 3), 3));
+  const idx = []; for (let i = 0; i < 6; i++) idx.push(6, i, (i + 1) % 6); pg.setIndex(idx);
+  const palm = new THREE.Mesh(pg, palmMat); palm.frustumCulled = false; g.add(palm);
+  const ind = new THREE.Mesh(new THREE.SphereGeometry(0.006, 12, 8), new THREE.MeshBasicMaterial({color: 0xffffff, transparent: true, opacity: 0.9, depthTest: false, fog: false}));
+  ind.renderOrder = 500; rig.add(ind); ind.visible = false;
+  g.visible = false; rig.add(g);
+  return {g, joints, bones, pg, ind, pts: Array.from({length: 21}, () => new THREE.Vector3()),
+    seen: false, pinch: false, pointing: false, gesture: '', fingers: {}, depth: 0,
+    pw: new THREE.Vector3(), tip: new THREE.Vector3(), grab: null};
+}
+const hands = [makeHand(), makeHand()];
+
+function setBone(m, A, B, r) {
+  m.position.copy(A).add(B).multiplyScalar(0.5);
+  tmp.copy(B).sub(A); const L = tmp.length() || 1e-4;
+  m.scale.set(r, L, r); m.quaternion.setFromUnitVectors(UP, tmp.divideScalar(L));
+}
+function updateHandMesh(h) {
+  const P = h.pts;
+  for (let i = 0; i < 21; i++) h.joints[i].position.copy(P[i]);
+  CONN.forEach(([a, b], i) => setBone(h.bones[i], P[a], P[b], BONE_R));
+  const c = tmp2.set(0, 0, 0); RING.forEach(i => c.add(P[i])); c.multiplyScalar(1 / 6);
+  const a = h.pg.attributes.position.array;
+  RING.forEach((pi, i) => { a[i * 3] = P[pi].x; a[i * 3 + 1] = P[pi].y; a[i * 3 + 2] = P[pi].z; });
+  a[18] = c.x; a[19] = c.y; a[20] = c.z; h.pg.attributes.position.needsUpdate = true;
+}
+
+// ================= Gestos =================
+const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+function analyze(lm, aspect, prevPinch) {
+  const P = lm.map(p => ({x: p.x, y: p.y * aspect, z: p.z}));
+  const size = d3(P[0], P[9]) || 1e-3;
+  const ext = (t, p) => d3(P[t], P[0]) > d3(P[p], P[0]) * 1.12;
+  const f = {I: ext(8, 6), M: ext(12, 10), A: ext(16, 14), P: ext(20, 18)};
+  const T = d3(P[4], P[17]) > d3(P[3], P[17]) * 1.05 && d3(P[4], P[5]) > size * 0.45;
+  const ratio = d3(P[4], P[8]) / size;
+  const pinch = prevPinch ? ratio < 0.44 : ratio < 0.30;
+  const n = f.I + f.M + f.A + f.P;
+  let g = 'Mão';
+  if (pinch) g = 'Pinça';
+  else if (n === 4 && T) g = 'Mão aberta';
+  else if (n === 0 && !T) g = 'Punho';
+  else if (n === 0 && T) g = 'Joinha';
+  else if (f.I && !f.M && !f.A && !f.P) g = 'Apontando';
+  else if (f.I && f.M && !f.A && !f.P) g = 'Paz';
+  else if (f.I && f.P && !f.M && !f.A) g = 'Rock';
+  return {gesture: g, pinch, fingers: {T, ...f}};
+}
+
+// ================= Janelas AR =================
+function rr(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+const wins = [];
+function makeWindow(o) {
+  const cw = 512, ch = Math.round(512 * o.h / o.w);
+  const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
+  const tex = new THREE.CanvasTexture(cv); tex.minFilter = THREE.LinearFilter; tex.anisotropy = 4;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(o.w, o.h), new THREE.MeshBasicMaterial({map: tex, transparent: true, fog: false}));
+  scene.add(mesh);
+  const w = Object.assign({mesh, cv, ctx: cv.getContext('2d'), tex, cw, ch, grabbers: new Set(), off: new THREE.Vector3(), d0: 1, s0: 1, dirty: true, hover: false, hoverBtn: -1, last: 0, buttons: null}, o);
+  wins.push(w); return w;
+}
+function drawWin(w) {
+  const c = w.ctx, cw = w.cw, ch = w.ch, held = w.grabbers.size > 0;
+  c.clearRect(0, 0, cw, ch);
+  rr(c, 4, 4, cw - 8, ch - 8, 26); c.fillStyle = 'rgba(6,6,6,.86)'; c.fill();
+  c.lineWidth = held ? 4 : 2; c.strokeStyle = held ? '#fff' : w.hover ? '#9a9a9a' : '#3d3d3d'; c.stroke();
+  c.fillStyle = '#8a8a8a'; c.font = '400 21px system-ui,sans-serif'; c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+  c.fillText(w.title.toUpperCase().split('').join(String.fromCharCode(8202)), 30, 46);
+  rr(c, cw - 96, 30, 64, 8, 4); c.fillStyle = held ? '#fff' : '#4a4a4a'; c.fill();
+  c.beginPath(); c.moveTo(26, 64); c.lineTo(cw - 26, 64); c.strokeStyle = '#262626'; c.lineWidth = 2; c.stroke();
+  w.draw(w, c, cw, ch);
+  w.tex.needsUpdate = true; w.dirty = false;
+}
+const HAND_ACTIONS = {
+  skin() { skinIdx = (skinIdx + 1) % SKINS.length; skin.color.setHex(SKINS[skinIdx][1]); palmMat.color.setHex(SKINS[skinIdx][1]); },
+  center() { recenter(); },
+  vr() { toggleVR(); },
+  cam() { switchCam(); },
+  space() { toggleSpace(); }
+};
+makeWindow({title: 'Controles', w: 0.22, h: 0.17, buttons: [
+  {label: 'Centralizar', act: 'center'}, {label: 'Modo VR', act: 'vr'},
+  {label: 'Trocar câmera', act: 'cam'}, {label: 'Cor da mão', act: 'skin'},
+  {label: 'Transformar Espaço', act: 'space', wide: true}],
+  draw(w, c, cw, ch) {
+    const gap = 14, top = 82, bh = (ch - top - 26 - gap * 2) / 3, bw = (cw - 60 - gap) / 2;
+    w.rects = w.buttons.map((b, i) => b.wide ? {x: 30, y: top + 2 * (bh + gap), w: cw - 60, h: bh}
+      : {x: 30 + (i % 2) * (bw + gap), y: top + Math.floor(i / 2) * (bh + gap), w: bw, h: bh});
+    w.buttons.forEach((b, i) => {
+      const r = w.rects[i], hv = w.hoverBtn === i, fl = performance.now() - (b.t || 0) < 300;
+      const on = b.act === 'space' && SP.on;
+      rr(c, r.x, r.y, r.w, r.h, 18); c.fillStyle = (hv || fl) ? '#fff' : on ? '#2a2a2a' : '#141414'; c.fill();
+      c.strokeStyle = (hv || on) ? '#fff' : '#555'; c.lineWidth = 2; c.stroke();
+      c.fillStyle = (hv || fl) ? '#000' : '#eee'; c.font = '400 24px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+      let t = b.label; if (b.act === 'skin') t = SKINS[skinIdx][0];
+      if (b.act === 'space') t = SP.anim ? 'Renderizando…' : SP.on ? 'Voltar ao Real' : 'Transformar Espaço';
+      c.fillText(t, r.x + r.w / 2, r.y + r.h / 2);
+    });
+  }});
+makeWindow({title: 'Relógio', w: 0.22, h: 0.14,
+  draw(w, c, cw, ch) {
+    const d = new Date();
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillStyle = '#fff'; c.font = '200 130px system-ui,sans-serif';
+    c.fillText(d.toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'}), cw / 2, ch / 2 + 6);
+    c.fillStyle = '#8a8a8a'; c.font = '300 26px system-ui,sans-serif';
+    c.fillText(d.toLocaleDateString('pt-BR', {weekday: 'long', day: 'numeric', month: 'long'}), cw / 2, ch - 56);
+  }});
+makeWindow({title: 'Mãos', w: 0.22, h: 0.14,
+  draw(w, c, cw, ch) {
+    c.textBaseline = 'middle'; c.textAlign = 'left';
+    hands.forEach((h, i) => {
+      const y = 126 + i * 100;
+      c.fillStyle = h.seen ? '#fff' : '#555'; c.font = '400 28px system-ui,sans-serif';
+      c.fillText(h.seen ? h.gesture : 'sem mão', 30, y);
+      c.fillStyle = '#777'; c.font = '300 20px system-ui,sans-serif';
+      c.fillText('MÃO ' + (i + 1) + (h.seen ? '  ·  ' + Math.round(h.depth * 100) + ' cm' : ''), 30, y + 32);
+      ['T', 'I', 'M', 'A', 'P'].forEach((k, j) => {
+        const on = h.seen && h.fingers[k], x = cw - 220 + j * 40;
+        c.beginPath(); c.arc(x, y + 8, 12, 0, 7); c.fillStyle = on ? '#fff' : 'transparent'; c.fill();
+        c.strokeStyle = on ? '#fff' : '#555'; c.lineWidth = 2; c.stroke();
+      });
+    });
+  }});
+function layoutWindows() {
+  const e = new THREE.Euler().setFromQuaternion(rig.quaternion, 'YXZ'), yaw = e.y;
+  const spots = [[-0.25, 0.0, -0.5], [0.0, 0.0, -0.5], [0.25, 0.0, -0.5]];
+  wins.forEach((w, i) => { w.mesh.position.set(...spots[i]).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw); w.mesh.scale.setScalar(1); w.dirty = true; });
+}
+function rebase(w) {
+  const g = [...w.grabbers];
+  if (g.length === 1) w.off.copy(w.mesh.position).sub(g[0].pw);
+  else if (g.length === 2) {
+    const c = g[0].pw.clone().add(g[1].pw).multiplyScalar(0.5);
+    w.off.copy(w.mesh.position).sub(c); w.d0 = g[0].pw.distanceTo(g[1].pw); w.s0 = w.mesh.scale.x;
+  }
+  w.dirty = true;
+}
+function release(h) { if (h.grab) { h.grab.grabbers.delete(h); rebase(h.grab); h.grab = null; } }
+
+// ================= HUD (gesto atual) =================
+const hudC = document.createElement('canvas'); hudC.width = 512; hudC.height = 96;
+const hudT = new THREE.CanvasTexture(hudC);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.0413), new THREE.MeshBasicMaterial({map: hudT, transparent: true, depthTest: false, fog: false}));
+hud.position.set(0, -0.115, -0.6); hud.renderOrder = 999; rig.add(hud);
+let hudText = null;
+function setHud(t) {
+  if (t === hudText) return; hudText = t;
+  const c = hudC.getContext('2d'); c.clearRect(0, 0, 512, 96);
+  if (t) { rr(c, 96, 22, 320, 52, 26); c.fillStyle = 'rgba(0,0,0,.7)'; c.fill(); c.strokeStyle = '#555'; c.lineWidth = 2; c.stroke();
+    c.fillStyle = '#fff'; c.font = '400 28px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(t.toUpperCase(), 256, 49); }
+  hudT.needsUpdate = true;
+}
+
+// ================= Câmera + MediaPipe =================
+let stream = null, busy = false, running = false, mp = null;
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: facing}, width: {ideal: 640}, height: {ideal: 480}}, audio: false});
+  video.srcObject = stream; await video.play();
+}
+async function switchCam() { facing = facing === 'environment' ? 'user' : 'environment'; await startCamera(); }
+function initHands() {
+  if (mp) return;
+  if (typeof Hands === 'undefined') throw new Error('o MediaPipe não carregou (sem internet ou bloqueado)');
+  mp = new Hands({locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
+  mp.setOptions({maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.5});
+  mp.onResults(onResults);
+}
+const lastSeen = [0, 0];
+function onResults(res) {
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480, aspect = vh / vw;
+  const now = performance.now(), mir = facing === 'user', Fp = D / PW;
+  (res.multiHandLandmarks || []).forEach((lm, i) => {
+    if (i > 1) return;
+    const h = hands[i], a = analyze(lm, aspect, h.pinch);
+    const s = Math.hypot(lm[0].x - lm[9].x, (lm[0].y - lm[9].y) * aspect);
+    const depth = clamp(HAND_REAL * GAIN * Fp / Math.max(s, 0.02), 0.15, 1.0);
+    lm.forEach((p, j) => {
+      const nx = mir ? 1 - p.x : p.x;
+      const dz = Math.max(0.08, depth + p.z * (depth / Fp));
+      const f = dz / D;
+      tmp.set((nx - 0.5) * PW * f, -(p.y - 0.5) * PH * f, -dz);
+      h.pts[j].lerp(tmp, h.seen ? 0.55 : 1);
+    });
+    h.depth = depth; h.seen = true; lastSeen[i] = now;
+    if (h.gesture !== a.gesture) wins.forEach(w => w.title === 'Mãos' && (w.dirty = true));
+    h.gesture = a.gesture; h.pinch = a.pinch; h.pointing = a.gesture === 'Apontando'; h.fingers = a.fingers;
+    h.g.visible = true;
+  });
+  hands.forEach((h, i) => { if (now - lastSeen[i] > 250 && h.seen) { h.seen = false; h.g.visible = false; h.ind.visible = false; h.pinch = false; h.pointing = false; release(h); } });
+}
+async function detectLoop() {
+  if (!running) return;
+  if (video.readyState >= 2 && !busy) { busy = true; try { await mp.send({image: video}); } catch (e) {} busy = false; }
+  requestAnimationFrame(detectLoop);
+}
+
+// ================= Giroscópio =================
+let hasGyro = false, devQ = new THREE.Quaternion(), yawOff = 0, dragYaw = 0, dragPitch = 0;
+const zAxis = new THREE.Vector3(0, 0, 1), q1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2), q0 = new THREE.Quaternion(), eu = new THREE.Euler();
+function onOrient(e) {
+  if (e.alpha == null) return; hasGyro = true;
+  const o = (screen.orientation ? screen.orientation.angle : window.orientation || 0) * Math.PI / 180;
+  eu.set(THREE.MathUtils.degToRad(e.beta), THREE.MathUtils.degToRad(e.alpha), -THREE.MathUtils.degToRad(e.gamma), 'YXZ');
+  devQ.setFromEuler(eu).multiply(q1).multiply(q0.setFromAxisAngle(zAxis, -o));
+}
+async function startGyro() {
+  try { if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  window.addEventListener('deviceorientationabsolute', onOrient, true);
+  window.addEventListener('deviceorientation', e => { if (!hasGyro || !('ondeviceorientationabsolute' in window)) onOrient(e); }, true);
+}
+function recenter() {
+  const e = new THREE.Euler().setFromQuaternion(devQ, 'YXZ'); yawOff = -e.y; dragYaw = 0; dragPitch = 0;
+  rig.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), yawOff);
+  if (hasGyro) rig.quaternion.multiply(devQ);
+  layoutWindows();
+}
+let drag = null;
+$('gl').addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; });
+addEventListener('pointerup', () => drag = null);
+addEventListener('pointermove', e => { if (!drag || hasGyro) return; dragYaw -= (e.clientX - drag[0]) * 0.005; dragPitch = clamp(dragPitch - (e.clientY - drag[1]) * 0.005, -1.4, 1.4); drag = [e.clientX, e.clientY]; });
+
+// ================= Interação =================
+function interact() {
+  rig.updateMatrixWorld(true);
+  const now = performance.now();
+  wins.forEach(w => { w.nh = false; w.nb = -1; });
+  hands.forEach(h => {
+    if (!h.seen) return;
+    h.pw.copy(h.pts[4]).add(h.pts[8]).multiplyScalar(0.5); rig.localToWorld(h.pw);
+    h.tip.copy(h.pts[8]); rig.localToWorld(h.tip);
+    h.ind.position.copy(h.pts[4]).add(h.pts[8]).multiplyScalar(0.5);
+    h.ind.visible = true; h.ind.scale.setScalar(h.pinch ? 1.5 : 1);
+    h.ind.material.color.setHex(h.grab ? 0xffffff : h.pinch ? 0xdddddd : 0x888888);
+    if (h.pinch) {
+      if (!h.grab) {
+        let best = null, bd = 0.09;
+        wins.forEach(w => {
+          const l = w.mesh.worldToLocal(h.pw.clone()), sc = w.mesh.scale.x;
+          const d = Math.hypot(Math.max(0, Math.abs(l.x) - w.w / 2) * sc, Math.max(0, Math.abs(l.y) - w.h / 2) * sc, Math.abs(l.z) * sc);
+          if (d < bd) { bd = d; best = w; }
+        });
+        if (best) { h.grab = best; best.grabbers.add(h); rebase(best); }
+      }
+    } else release(h);
+    // hover da pinça e toque com o indicador
+    wins.forEach(w => {
+      const l = w.mesh.worldToLocal(h.pw.clone()), sc = w.mesh.scale.x;
+      if (Math.abs(l.x) < w.w / 2 + 0.06 / sc && Math.abs(l.y) < w.h / 2 + 0.06 / sc && Math.abs(l.z) * sc < 0.09) w.nh = true;
+      if (w.buttons && h.pointing) {
+        const t = w.mesh.worldToLocal(h.tip.clone()), z = t.z * sc;
+        const px = (t.x / w.w + 0.5) * w.cw, py = (0.5 - t.y / w.h) * w.ch;
+        if (Math.abs(z) < 0.07 && w.rects) w.rects.forEach((r, i) => {
+          if (px > r.x && px < r.x + r.w && py > r.y && py < r.y + r.h) {
+            w.nb = i;
+            if (z < 0.03 && z > -0.07 && now - (w.buttons[i].t || 0) > 900) { w.buttons[i].t = now; HAND_ACTIONS[w.buttons[i].act](); w.dirty = true; setTimeout(() => w.dirty = true, 320); }
+          }
+        });
+      }
+    });
+  });
+  const head = new THREE.Vector3();
+  wins.forEach(w => {
+    const g = [...w.grabbers];
+    if (g.length) {
+      let target;
+      if (g.length === 1) target = g[0].pw.clone().add(w.off);
+      else {
+        target = g[0].pw.clone().add(g[1].pw).multiplyScalar(0.5).add(w.off);
+        const sc = clamp(w.s0 * g[0].pw.distanceTo(g[1].pw) / Math.max(w.d0, 0.03), 0.5, 2.5);
+        w.mesh.scale.setScalar(THREE.MathUtils.lerp(w.mesh.scale.x, sc, 0.3));
+      }
+      w.mesh.position.lerp(target, 0.5);
+    }
+    w.mesh.lookAt(head);
+    if (w.hover !== w.nh || w.hoverBtn !== w.nb) { w.hover = w.nh; w.hoverBtn = w.nb; w.dirty = true; }
+  });
+}
+
+// ================= Transformar Espaço: quarto gamer cyberpunk low poly =================
+const U = {uReveal: {value: 0}, uOrigin: {value: new THREE.Vector3(0, 0, 0)}};
+const REV_A = `float dRev = length(vWPos - uOrigin);
+float tRev = (uReveal - dRev) / 0.5;
+if (tRev < 0.0) discard;
+vec3 cellP = floor(vWPos * 16.0);
+float hRev = fract(sin(dot(cellP, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+if (tRev < 1.0 && hRev > tRev) discard;`;
+const REV_B = `if (tRev < 1.0) {
+  vec3 fr = fract(vWPos * 16.0);
+  float ln = step(0.86, max(max(fr.x, fr.y), fr.z));
+  float kk = clamp(ln * (1.0 - tRev) * 1.6 + (1.0 - tRev) * 0.45, 0.0, 1.0);
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.15, 0.9, 1.0), kk);
+}`;
+function patch(m) {
+  m.onBeforeCompile = sh => {
+    sh.uniforms.uReveal = U.uReveal; sh.uniforms.uOrigin = U.uOrigin;
+    sh.vertexShader = 'varying vec3 vWPos;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    sh.fragmentShader = 'varying vec3 vWPos;\nuniform float uReveal;\nuniform vec3 uOrigin;\n' + sh.fragmentShader
+      .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\n' + REV_A)
+      .replace('#include <dithering_fragment>', '#include <dithering_fragment>\n' + REV_B);
+  };
+  return m;
+}
+const room = new THREE.Group(); room.visible = false; scene.add(room);
+const FY = -1.35, CH = 2.6, CY = FY + CH;
+const STD = (c, o) => patch(new THREE.MeshStandardMaterial(Object.assign({color: c, flatShading: true, roughness: 0.85, metalness: 0.05}, o || {})));
+const NEON = c => patch(new THREE.MeshBasicMaterial({color: c, fog: false}));
+const bx = (w, h, d, x, y, z, m, p) => { const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, z); (p || room).add(o); return o; };
+function ctex(w, h, fn) { const c = document.createElement('canvas'); c.width = w; c.height = h; fn(c.getContext('2d'), w, h); const t = new THREE.CanvasTexture(c); t.anisotropy = 4; return t; }
+function neonTex(text, col, w, h, fs) {
+  return ctex(w, h, c => { c.font = '700 ' + fs + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.shadowColor = col; c.shadowBlur = 22; c.strokeStyle = col; c.lineWidth = 5; c.strokeText(text, w / 2, h / 2);
+    c.fillStyle = '#fff'; c.fillText(text, w / 2, h / 2); });
+}
+function screenTex(kind) {
+  return ctex(256, 144, (c, w, h) => {
+    c.fillStyle = '#050510'; c.fillRect(0, 0, w, h);
+    if (kind === 0) { for (let i = 0; i < 14; i++) { c.fillStyle = ['#19e6ff', '#ff2d95', '#9d7bff', '#7dffb0'][i % 4]; c.fillRect(12 + (i % 3) * 14, 10 + i * 9, 20 + Math.random() * 150, 4); } }
+    else if (kind === 1) {
+      const g = c.createLinearGradient(0, 0, w, h); g.addColorStop(0, '#2a0a5e'); g.addColorStop(1, '#ff2d95'); c.fillStyle = g; c.fillRect(0, 0, w, h);
+      c.fillStyle = 'rgba(0,0,0,.4)'; c.beginPath(); c.moveTo(0, h); c.lineTo(w * .3, h * .55); c.lineTo(w * .55, h * .8); c.lineTo(w * .8, h * .4); c.lineTo(w, h); c.fill();
+      c.fillStyle = '#fff'; c.fillRect(w / 2 - 1, h / 2 - 8, 2, 16); c.fillRect(w / 2 - 8, h / 2 - 1, 16, 2); c.fillStyle = '#19e6ff'; c.fillRect(10, 10, 80, 6);
+    } else {
+      c.strokeStyle = '#19e6ff'; c.lineWidth = 2; c.beginPath();
+      for (let x = 0; x <= w; x += 8) { const y = h * .6 - Math.sin(x * .05) * 18 - Math.random() * 14; x ? c.lineTo(x, y) : c.moveTo(x, y); }
+      c.stroke(); c.fillStyle = '#ff2d95'; for (let i = 0; i < 8; i++) c.fillRect(14 + i * 28, h - 10 - Math.random() * 40, 14, 40);
+    }
+  });
+}
+const wallM = STD(0x15151f), ceilM = STD(0x0e0e16), floorM = STD(0x0b0b12), darkM = STD(0x1b1b26), grayM = STD(0x2c2c3a);
+const pinkM = NEON(0xff2d95), cyanM = NEON(0x19e6ff), purpleM = NEON(0x8a3dff);
+const kbRGB = NEON(0xff2d95), towerRGB = NEON(0x19e6ff);
+
+// --- casca do quarto ---
+bx(5.2, .1, 5.2, 0, FY - .05, 0, floorM); bx(5.2, .1, 5.2, 0, CY + .05, 0, ceilM);
+bx(.1, CH, 5.2, -2.65, FY + CH / 2, 0, wallM); bx(.1, CH, 5.2, 2.65, FY + CH / 2, 0, wallM); bx(5.2, CH, .1, 0, FY + CH / 2, 2.65, wallM);
+const WZ = -2.65;
+bx(1.0, CH, .1, -2.1, FY + CH / 2, WZ, wallM); bx(1.0, CH, .1, 2.1, FY + CH / 2, WZ, wallM);
+bx(3.2, .8, .1, 0, FY + .4, WZ, wallM); bx(3.2, .4, .1, 0, CY - .2, WZ, wallM);
+bx(3.3, .06, .16, 0, -.55, WZ, grayM); bx(.05, 1.4, .05, 0, .15, WZ + .02, darkM); bx(3.2, .04, .05, 0, .15, WZ + .02, darkM);
+// neon
+bx(5.2, .03, .03, 0, CY - .03, -2.58, cyanM); bx(5.2, .03, .03, 0, CY - .03, 2.58, pinkM);
+bx(.03, .03, 5.2, -2.58, CY - .03, 0, purpleM); bx(.03, .03, 5.2, 2.58, CY - .03, 0, purpleM);
+bx(5.2, .02, .02, 0, FY + .04, 2.58, pinkM); bx(.02, .02, 5.2, -2.58, FY + .04, 0, cyanM);
+bx(.02, .04, 4.8, -2.59, .2, 0, pinkM); bx(.04, CH, .04, -2.58, FY + CH / 2, 2.58, purpleM); bx(.04, CH, .04, 2.58, FY + CH / 2, 2.58, cyanM);
+const ringL = new THREE.Mesh(new THREE.TorusGeometry(.55, .018, 6, 32), cyanM); ringL.rotation.x = Math.PI / 2; ringL.position.set(0, CY - .04, 0); room.add(ringL);
+
+// --- mesa gamer (parede direita) ---
+bx(.8, .05, 2.0, 2.15, FY + .75, -.9, grayM);
+[[1.8, -1.85], [1.8, .05], [2.5, -1.85], [2.5, .05]].forEach(([x, z]) => bx(.05, .75, .05, x, FY + .375, z, darkM));
+bx(.7, .012, 1.9, 2.15, FY + .715, -.9, pinkM);
+function monitor(x, z, rot, kind) {
+  const g = new THREE.Group(); g.position.set(x, FY + 1.08, z); g.rotation.y = rot; room.add(g);
+  bx(.74, .44, .04, 0, 0, 0, darkM, g);
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(.68, .38), patch(new THREE.MeshBasicMaterial({map: screenTex(kind), fog: false}))); s.position.z = .021; g.add(s);
+  bx(.05, .24, .04, 0, -.3, -.04, darkM, g);
+}
+monitor(2.42, -.9, -Math.PI / 2, 0); monitor(2.3, -1.58, -.896, 1); monitor(2.3, -.22, -2.25, 2);
+bx(.17, .02, .52, 1.95, FY + .785, -.9, darkM); bx(.15, .004, .5, 1.95, FY + .797, -.9, kbRGB); bx(.06, .02, .1, 1.95, FY + .785, -.4, darkM);
+bx(.28, .52, .5, 2.3, FY + .26, .55, darkM); bx(.01, .42, .4, 2.15, FY + .26, .55, towerRGB);
+bx(.12, .22, .12, 2.35, FY + .89, -1.75, darkM); bx(.12, .22, .12, 2.35, FY + .89, -.05, darkM);
+const hs = new THREE.Group(); hs.position.set(2.5, FY + .86, -1.2); room.add(hs);
+const hsA = new THREE.Mesh(new THREE.TorusGeometry(.08, .012, 6, 12, Math.PI), darkM); hs.add(hsA); bx(.04, .07, .06, -.08, 0, 0, pinkM, hs); bx(.04, .07, .06, .08, 0, 0, pinkM, hs);
+// cadeira gamer
+const ch = new THREE.Group(); ch.position.set(1.4, FY, -.9); ch.rotation.y = .25; room.add(ch);
+const cbase = new THREE.Mesh(new THREE.CylinderGeometry(.28, .28, .03, 5), darkM); cbase.position.y = .1; ch.add(cbase);
+const post = new THREE.Mesh(new THREE.CylinderGeometry(.04, .04, .3, 6), darkM); post.position.y = .25; ch.add(post);
+bx(.5, .08, .5, 0, .46, 0, darkM, ch); bx(.08, .75, .46, -.24, .86, 0, darkM, ch); bx(.012, .6, .05, -.195, .88, 0, pinkM, ch); bx(.08, .18, .26, -.28, 1.32, 0, grayM, ch);
+bx(.34, .03, .05, 0, .65, .28, darkM, ch); bx(.34, .03, .05, 0, .65, -.28, darkM, ch);
+// cama (parede esquerda)
+const bed = new THREE.Group(); bed.position.set(-1.95, FY, .5); room.add(bed);
+bx(1.1, .3, 2.1, 0, .15, 0, darkM, bed); bx(1.05, .16, 2.0, 0, .38, 0, grayM, bed); bx(1.07, .05, 1.1, 0, .47, -.4, STD(0x3a1c5e), bed);
+bx(.4, .1, .28, -.25, .5, .8, STD(0xdcdce6), bed); bx(.4, .1, .28, .25, .5, .8, STD(0xdcdce6), bed);
+bx(1.1, .7, .08, 0, .6, 1.05, darkM, bed); bx(1.0, .02, .02, 0, .96, 1.05, cyanM, bed); bx(1.12, .02, 2.12, 0, .02, 0, purpleM, bed);
+bx(.4, .45, .4, -2.35, FY + .225, -.85, darkM);
+const lamp = new THREE.Mesh(new THREE.IcosahedronGeometry(.07, 0), NEON(0xff5ad0)); lamp.position.set(-2.35, FY + .55, -.85); room.add(lamp);
+// parede do fundo: estante, letreiro, pôster, porta
+bx(1.6, .04, .3, -.6, FY + 1.05, 2.45, darkM); bx(1.6, .04, .3, -.6, FY + 1.55, 2.45, darkM);
+const pal = [0xff2d95, 0x19e6ff, 0x8a3dff, 0xffd27a, 0x7dffb0];
+for (let i = 0; i < 12; i++) { const hh = .08 + Math.random() * .14, lvl = i % 2 ? 1.55 : 1.05;
+  bx(.06 + Math.random() * .04, hh, .08, -1.3 + (i >> 1) * .24 + (i % 2) * .05, FY + lvl + .02 + hh / 2, 2.45, STD(pal[i % 5], {emissive: pal[i % 5], emissiveIntensity: .25})); }
+const signMat = patch(new THREE.MeshBasicMaterial({map: neonTex('GAME ON', '#ff2d95', 512, 160, 110), transparent: true, fog: false}));
+const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.3, .4), signMat); sign.position.set(.9, .55, 2.57); sign.rotation.y = Math.PI; room.add(sign);
+const poster = new THREE.Mesh(new THREE.PlaneGeometry(.55, .75), patch(new THREE.MeshBasicMaterial({map: ctex(220, 300, (c, w, h) => {
+  const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, '#12042b'); g.addColorStop(1, '#ff2d95'); c.fillStyle = g; c.fillRect(0, 0, w, h);
+  c.fillStyle = '#05010c'; c.beginPath(); c.moveTo(0, h); c.lineTo(50, 170); c.lineTo(90, 210); c.lineTo(140, 130); c.lineTo(w, h); c.fill();
+  c.strokeStyle = '#19e6ff'; c.lineWidth = 6; c.strokeRect(6, 6, w - 12, h - 12); c.fillStyle = '#fff'; c.font = '700 34px system-ui'; c.textAlign = 'center'; c.fillText('LEVEL UP', w / 2, 60); }), fog: false})));
+poster.position.set(-1.9, .1, 2.58); poster.rotation.y = Math.PI; room.add(poster);
+bx(.9, 2.0, .06, 1.6, FY + 1.0, 2.58, darkM); bx(.9, .02, .02, 1.6, FY + 2.0, 2.55, pinkM); bx(.02, 2.0, .02, 1.15, FY + 1.0, 2.55, pinkM); bx(.02, 2.0, .02, 2.05, FY + 1.0, 2.55, pinkM);
+// tapete e pufe
+const rug = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 1.2, .01, 28), STD(0x1f1f33)); rug.position.set(0, FY + .01, .2); room.add(rug);
+const rugR = new THREE.Mesh(new THREE.RingGeometry(1.2, 1.26, 48), patch(new THREE.MeshBasicMaterial({color: 0xff2d95, side: THREE.DoubleSide, fog: false}))); rugR.rotation.x = -Math.PI / 2; rugR.position.set(0, FY + .013, .2); room.add(rugR);
+const bean = new THREE.Mesh(new THREE.IcosahedronGeometry(.42, 0), STD(0x4a2a7a)); bean.scale.set(1, .62, 1); bean.position.set(-.9, FY + .26, 1.75); room.add(bean);
+const pr = new THREE.Mesh(new THREE.PlaneGeometry(.6, .8), patch(new THREE.MeshBasicMaterial({map: neonTex('CYBER', '#19e6ff', 300, 400, 70), transparent: true, fog: false})));
+pr.position.set(2.58, .15, 1.3); pr.rotation.y = -Math.PI / 2; room.add(pr);
+
+// --- cidade cyberpunk (vista pela janela) ---
+const city = new THREE.Group(); room.add(city);
+const winTex = ctex(64, 64, (c, w, h) => { c.fillStyle = '#06050c'; c.fillRect(0, 0, w, h); const cols = ['#ffd27a', '#8ff3ff', '#ff6ad5', '#ffffff'];
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) if (Math.random() < .42) { c.fillStyle = cols[(Math.random() * 4) | 0]; c.fillRect(x * 8 + 1, y * 8 + 2, 5, 4); } });
+winTex.wrapS = winTex.wrapT = THREE.RepeatWrapping;
+const bMats = [0x8a7cff, 0xff7ad9, 0x6ee7ff, 0xb0b0ff, 0xffa3a3, 0xffffff].map(c => patch(new THREE.MeshBasicMaterial({map: winTex, color: c})));
+function scaleUV(g, w, h, d) { const uv = g.attributes.uv, S = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
+  for (let f = 0; f < 6; f++) for (let v = 0; v < 4; v++) { const i = f * 4 + v; uv.setXY(i, uv.getX(i) * S[f][0] / 7, uv.getY(i) * S[f][1] / 7); } }
+const SIGNS = [['NEON', '#ff2d95'], ['HOTEL', '#19e6ff'], ['RAMEN', '#ffd27a'], ['ARCADE', '#9d7bff'], ['24H', '#7dffb0']];
+[-16, -28, -44, -62, -86].forEach((rz, row) => {
+  let x = -90 + Math.random() * 6;
+  while (x < 90) {
+    const w = 5 + Math.random() * 8, d = 5 + Math.random() * 8, top = -14 + Math.random() * (26 + row * 8), h = top + 90;
+    const g = new THREE.BoxGeometry(w, h, d); scaleUV(g, w, h, d);
+    const m = new THREE.Mesh(g, bMats[(Math.random() * 6) | 0]); m.position.set(x + w / 2, -90 + h / 2, rz); city.add(m);
+    if (Math.random() < .35) bx(.4, .4, .4, x + w / 2, top + .3, rz, NEON(0xff2040), city);
+    if (row < 3 && Math.random() < .22) {
+      const s = SIGNS[(Math.random() * 5) | 0];
+      const sg = new THREE.Mesh(new THREE.PlaneGeometry(6, 2.2), patch(new THREE.MeshBasicMaterial({map: neonTex(s[0], s[1], 256, 96, 64), transparent: true, fog: false})));
+      sg.position.set(x + w / 2, top - 4 - Math.random() * 6, rz + d / 2 + .08); city.add(sg);
+    }
+    x += w + 1 + Math.random() * 3;
+  }
+});
+const cars = [];
+for (let i = 0; i < 12; i++) {
+  const g = new THREE.Group(), dir = Math.random() < .5 ? 1 : -1, near = i < 6;
+  bx(.9, .16, .38, 0, 0, 0, STD(0x22222e), g); bx(.5, .12, .3, -.05, .12, 0, STD(0x111118), g);
+  bx(.04, .07, .3, dir * .46, 0, 0, NEON(0xfff2c0), g); bx(.04, .07, .3, -dir * .46, 0, 0, NEON(0xff2040), g);
+  bx(1.6, .025, .025, -dir * 1.3, 0, 0, NEON(i % 2 ? 0xff2d95 : 0x19e6ff), g);
+  g.position.set(Math.random() * 100 - 50, near ? -3 + Math.random() * 9 : 8 + Math.random() * 20, near ? -4.8 - Math.random() * 3.6 : -20 - Math.random() * 40);
+  g.userData.v = dir * (3 + Math.random() * 5) * (near ? 1 : 3); g.scale.setScalar(near ? 1 : 2.5); g.rotation.y = dir > 0 ? 0 : Math.PI; city.add(g); cars.push(g);
+}
+const dome = new THREE.Mesh(new THREE.SphereGeometry(150, 24, 16), patch(new THREE.MeshBasicMaterial({map: ctex(8, 256, (c, w, h) => {
+  const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, '#03000a'); g.addColorStop(.38, '#12042b'); g.addColorStop(.47, '#4d0f5f'); g.addColorStop(.5, '#e0308f'); g.addColorStop(.53, '#2a0a45'); g.addColorStop(1, '#05010c');
+  c.fillStyle = g; c.fillRect(0, 0, w, h); }), side: THREE.BackSide, fog: false}))); room.add(dome);
+const sPos = new Float32Array(350 * 3);
+for (let i = 0; i < 350; i++) { const th = Math.random() * 6.283, y = .05 + Math.random() * .95, r = Math.sqrt(1 - y * y); sPos[i * 3] = Math.cos(th) * r * 145; sPos[i * 3 + 1] = y * 145; sPos[i * 3 + 2] = Math.sin(th) * r * 145; }
+const sg2 = new THREE.BufferGeometry(); sg2.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+room.add(new THREE.Points(sg2, patch(new THREE.PointsMaterial({color: 0xffffff, size: .7, fog: false}))));
+const moon = new THREE.Mesh(new THREE.IcosahedronGeometry(7, 1), NEON(0xe9eeff)); moon.position.set(-55, 40, -115); room.add(moon);
+const pl = [[0xff2d95, -2.3, -.7, -.85, 1.3, 5], [0x19e6ff, 1.7, .5, -.9, 1.2, 5.5], [0x8a3dff, 0, .9, .3, .8, 7]].map(([c, x, y, z, i, dist]) => {
+  const l = new THREE.PointLight(c, i, dist, 2); l.position.set(x, y, z); l.userData.base = i; room.add(l); return l; });
+
+// --- VFX da transformação ---
+const fx = new THREE.Group(); fx.visible = false; scene.add(fx);
+const addMat = (c, o) => new THREE.MeshBasicMaterial(Object.assign({color: c, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false}, o || {}));
+const waveGrid = new THREE.Mesh(new THREE.SphereGeometry(1, 36, 18), addMat(0x33e6ff, {wireframe: true, opacity: .35})); fx.add(waveGrid);
+const rings = [FY + .02, 0, CY - .02].map(y => { const m = new THREE.Mesh(new THREE.RingGeometry(.96, 1, 72), addMat(0xaaf6ff, {opacity: .9})); m.rotation.x = -Math.PI / 2; m.position.y = y; fx.add(m); return m; });
+const PN = 900, parDir = new Float32Array(PN * 3), parLag = new Float32Array(PN), parPos = new Float32Array(PN * 3), parCol = new Float32Array(PN * 3);
+for (let i = 0; i < PN; i++) {
+  const th = Math.random() * 6.283, y = Math.random() * 2 - 1, r = Math.sqrt(1 - y * y);
+  parDir[i * 3] = Math.cos(th) * r; parDir[i * 3 + 1] = y; parDir[i * 3 + 2] = Math.sin(th) * r; parLag[i] = Math.random() * 1.5;
+  const c = new THREE.Color([0x19e6ff, 0xff2d95, 0xffffff][i % 3]); parCol.set([c.r, c.g, c.b], i * 3);
+}
+const parGeo = new THREE.BufferGeometry(); parGeo.setAttribute('position', new THREE.BufferAttribute(parPos, 3)); parGeo.setAttribute('color', new THREE.BufferAttribute(parCol, 3));
+const par = new THREE.Points(parGeo, new THREE.PointsMaterial({size: .045, vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false}));
+par.frustumCulled = false; fx.add(par);
+
+const SP = {on: false, anim: 0, t: 0, time: 0, tick: 0};
+const MAXR = 152;
+const ctrlWin = wins.find(w => w.title === 'Controles');
+function radiusAt(t) {
+  if (t < 0.62) { const u = t / 0.62; return u * u * (3 - 2 * u) * 4.4; }
+  const u = (t - 0.62) / 0.38; return 4.4 + u * u * (MAXR - 4.4);
+}
+function toggleSpace() {
+  if (SP.anim) return;
+  if (!SP.on) {
+    room.rotation.y = new THREE.Euler().setFromQuaternion(rig.quaternion, 'YXZ').y;
+    room.visible = true; fx.visible = true; SP.on = true; SP.anim = 1; SP.t = 0;
+  } else { SP.anim = -1; pass.visible = true; fx.visible = true; }
+  if (ctrlWin) ctrlWin.dirty = true;
+}
+function updateSpace(dt) {
+  if (!SP.on) return;
+  SP.time += dt;
+  if (SP.anim) {
+    SP.t = clamp(SP.t + SP.anim * dt / (SP.anim > 0 ? 6.5 : 3.5), 0, 1);
+    if (SP.anim > 0 && SP.t >= 1) { SP.anim = 0; fx.visible = false; pass.visible = false; if (ctrlWin) ctrlWin.dirty = true; }
+    else if (SP.anim < 0 && SP.t <= 0) {
+      SP.anim = 0; SP.on = false; room.visible = false; fx.visible = false; U.uReveal.value = 0;
+      hemi.intensity = 1.05; sun.intensity = 0.8; if (ctrlWin) ctrlWin.dirty = true; return;
+    }
+  }
+  const r = radiusAt(SP.t); U.uReveal.value = r;
+  const k = clamp(r / 4.4, 0, 1);
+  hemi.intensity = THREE.MathUtils.lerp(1.05, 0.4, k); sun.intensity = THREE.MathUtils.lerp(0.8, 0.15, k);
+  pl.forEach(l => l.intensity = l.userData.base * k);
+  if (SP.anim) {
+    const fade = 1 - clamp((r - 4.4) / 6, 0, 1), rr0 = Math.max(r, 0.01);
+    waveGrid.scale.setScalar(rr0); waveGrid.material.opacity = 0.35 * clamp(r / 0.6, 0, 1) * (1 - clamp((r - 4.6) / 30, 0, 1));
+    rings.forEach(m => { m.scale.setScalar(rr0); m.material.opacity = 0.9 * fade; m.visible = fade > 0; });
+    par.material.opacity = clamp(r / 1.2, 0, 1) * (1 - clamp((r - 6) / 40, 0, 1));
+    for (let i = 0; i < PN; i++) {
+      const ri = Math.max(0.7, r - parLag[i]), j = Math.sin(SP.time * 3 + i) * 0.02;
+      parPos[i * 3] = parDir[i * 3] * ri + j; parPos[i * 3 + 1] = parDir[i * 3 + 1] * ri; parPos[i * 3 + 2] = parDir[i * 3 + 2] * ri - j;
+    }
+    parGeo.attributes.position.needsUpdate = true;
+    if (ctrlWin && (++SP.tick % 6 === 0)) ctrlWin.dirty = true;
+  }
+  // animações ambiente
+  kbRGB.color.setHSL((SP.time * .2) % 1, 1, .55); towerRGB.color.setHSL((SP.time * .2 + .3) % 1, 1, .55);
+  signMat.color.setScalar(.75 + .25 * Math.sin(SP.time * 7) * Math.sin(SP.time * 2.3));
+  cars.forEach(c => { c.position.x += c.userData.v * dt; if (c.position.x > 60) c.position.x = -60; else if (c.position.x < -60) c.position.x = 60; });
+}
+
+// ================= Loop de render =================
+let vrMode = false, lastClock = 0, lastHands = 0;
+function resize() { renderer.setSize(innerWidth, innerHeight, false); }
+addEventListener('resize', resize); resize();
+const Yv = new THREE.Vector3(0, 1, 0), Xv = new THREE.Vector3(1, 0, 0), pq = new THREE.Quaternion();
+function frame() {
+  requestAnimationFrame(frame);
+  const tN = performance.now(), dtS = Math.min(0.05, (tN - (frame.l || tN)) / 1000); frame.l = tN; updateSpace(dtS);
+  rig.quaternion.setFromAxisAngle(Yv, yawOff + dragYaw);
+  if (hasGyro) rig.quaternion.multiply(devQ); else rig.quaternion.multiply(pq.setFromAxisAngle(Xv, dragPitch));
+  hands.forEach(h => { if (h.seen) updateHandMesh(h); });
+  interact();
+  setHud(hands.filter(h => h.seen).map(h => h.gesture).join('  ·  '));
+  const now = performance.now();
+  wins.forEach(w => {
+    if (w.title === 'Relógio' && now - lastClock > 1000) { lastClock = now; w.dirty = true; }
+    if (w.title === 'Mãos' && now - lastHands > 200) { lastHands = now; w.dirty = true; }
+    if (w.dirty) drawWin(w);
+  });
+  const W = innerWidth, H = innerHeight;
+  renderer.setScissorTest(true);
+  if (vrMode) {
+    const a = (W / 2) / H; setFov(camL, a); setFov(camR, a); fitPass(a);
+    renderer.setViewport(0, 0, W / 2, H); renderer.setScissor(0, 0, W / 2, H); renderer.render(scene, camL);
+    renderer.setViewport(W / 2, 0, W / 2, H); renderer.setScissor(W / 2, 0, W / 2, H); renderer.render(scene, camR);
+  } else {
+    setFov(cam, W / H); fitPass(W / H);
+    renderer.setViewport(0, 0, W, H); renderer.setScissor(0, 0, W, H); renderer.render(scene, cam);
+  }
+}
+
+// ================= UI =================
+function toggleVR() {
+  vrMode = !vrMode; $('divider').style.display = vrMode ? 'block' : 'none';
+  $('menu').style.display = vrMode ? 'none' : 'flex';
+}
+async function fullscreen() {
+  try { await document.documentElement.requestFullscreen(); } catch (e) {}
+  try { await screen.orientation.lock('landscape'); } catch (e) {}
+}
+$('go').onclick = async () => {
+  $('msg').textContent = 'Carregando câmera e modelo de mãos…';
+  try {
+    initHands(); fullscreen(); await startGyro(); await startCamera();
+    $('start').style.display = 'none'; $('menu').style.display = 'flex';
+    running = true; detectLoop(); recenter(); setTimeout(recenter, 600);
+  } catch (e) {
+    const n = (e && e.name) || '';
+    let why = !navigator.mediaDevices ? 'página não segura: o endereço precisa começar com https://'
+      : n === 'NotAllowedError' ? 'permissão da câmera negada (o conversor de APK pode não liberar a câmera; veja Configurações > Apps > Permissões, ou use o Chrome)'
+      : n === 'NotFoundError' ? 'nenhuma câmera encontrada'
+      : n === 'NotReadableError' ? 'a câmera está em uso por outro app'
+      : (e.message || e);
+    $('msg').textContent = 'Erro' + (n ? ' (' + n + ')' : '') + ': ' + why + (window.isSecureContext ? '' : ' [contexto inseguro]');
+  }
+};
+$('bVR').onclick = toggleVR;
+$('gl').addEventListener('click', () => { if (vrMode) { $('menu').style.display = $('menu').style.display === 'none' ? 'flex' : 'none'; } });
+$('bCam').onclick = switchCam;
+$('bHand').onclick = () => { HAND_ACTIONS.skin(); wins.forEach(w => w.dirty = true); };
+$('bRec').onclick = recenter;
+$('bSpace').onclick = toggleSpace;
+$('bFull').onclick = fullscreen;
+layoutWindows();
+frame();
+})();
+</script>
+</body>
+</html>
